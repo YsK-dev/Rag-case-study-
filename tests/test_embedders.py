@@ -6,11 +6,13 @@ Needs the full requirements (the engine imports its libraries); the FAISS tests 
 import sys
 from pathlib import Path
 
-import numpy as np
 import pytest
 
+# Skipped in the light test job, which installs only the test tools.
 pytest.importorskip("chromadb")
 pytest.importorskip("sentence_transformers")
+
+import numpy as np  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import rag_engine  # noqa: E402
