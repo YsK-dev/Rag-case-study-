@@ -1273,8 +1273,8 @@ class RAGEngine:
         Metadata missing for a chunk comes back as an empty dict, so the lists stay aligned.
         """
         out: Dict[str, List] = {"ids": [], **{k: [] for k in include}}
-        total = self.collection.count()
-        for offset in range(0, total, CHROMA_PAGE):
+        offset = 0
+        while True:   # until a page comes back short, so chunks added meanwhile are not missed
             page = self.collection.get(include=include, limit=CHROMA_PAGE, offset=offset)
             out["ids"].extend(page["ids"])
             for k in include:
@@ -1282,6 +1282,9 @@ class RAGEngine:
                 if values is None:
                     values = [None] * len(page["ids"])
                 out[k].extend(values)
+            if len(page["ids"]) < CHROMA_PAGE:
+                break
+            offset += CHROMA_PAGE
         if "metadatas" in out:
             out["metadatas"] = [m or {} for m in out["metadatas"]]
         return out

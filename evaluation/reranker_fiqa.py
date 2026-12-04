@@ -31,7 +31,7 @@ Rules, fixed before running:
   candidates (the most the reranker could reach), and vector search's Hit@3 next to the exact
   search in `evaluation.embedder_choice` (ChromaDB's search is approximate).
 
-    python -m evaluation.reranker_fiqa            # about 60 min on a laptop CPU, most of it embedding
+    python -m evaluation.reranker_fiqa            # about 35 min on a laptop CPU, 25 of them embedding
     python -m evaluation.reranker_fiqa --saved    # recompute from the saved per-question results
 
 Passage vectors are kept in ~/.cache/rag-case-study/ so that a second run does not embed again.

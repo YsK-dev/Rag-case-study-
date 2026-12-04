@@ -33,4 +33,4 @@ jobs:
           cache-dependency-path: requirements.txt
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -r requirements.txt faiss-cpu
-      - run: python -m pytest -v tests/test_embedders.py tests/test_bm25_tokens.py
+      - run: python -m pytest -v tests/test_embedders.py tests/test_bm25_tokens.py tests/test_chroma_paging.py

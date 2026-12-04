@@ -49,12 +49,19 @@ def test_pages_return_every_chunk_in_order(tmp_path, monkeypatch):
     assert all(m["source"] == f"s{int(i[1:]) % 7}" for m, i in zip(data["metadatas"], data["ids"]))
 
 
+def test_chunk_without_metadata_gets_an_empty_dict(tmp_path, monkeypatch):
+    monkeypatch.setattr(rag_engine, "CHROMA_PAGE", 2)
+    e = engine(tmp_path)
+    e.collection.add(ids=["a", "b", "c"], documents=["x", "y", "z"], embeddings=np.ones((3, 4)).tolist(),
+                     metadatas=[{"source": "s"}, None, {"source": "s"}])
+    data = e._chroma_all(["documents", "metadatas"])
+    assert data["documents"] == ["x", "y", "z"] and data["metadatas"] == [{"source": "s"}, {}, {"source": "s"}]
+
+
 def test_large_collection_search_list_and_delete(tmp_path):
     n = 33_000
     e = engine(tmp_path)
-    fill(e, n)
-    with pytest.raises(Exception, match="too many SQL variables"):
-        e.collection.get(include=["documents", "metadatas"], limit=n)   # why pages are needed
+    fill(e, n)   # the old single-request reads failed here with "too many SQL variables"
 
     docs, metas = e._bm25_search("zebra", top_n=3)
     assert docs == [f"chunk {n - 1} zebra"] and metas == [{"source": f"s{(n - 1) % 7}"}]
