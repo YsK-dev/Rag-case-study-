@@ -181,13 +181,43 @@ reranker's confidence (AUROC 0.69 against 0.70).
 
 - Without a cut-off, vector search alone is better on the training claims and level on test.
   With a cut-off, the two are level on both; on test, vector search found a right abstract a
-  little less often, but the interval includes no difference.
+  little less often, but the interval includes 0, so there may be no difference.
 - Vector search alone takes 18 ms per claim, against about 550 ms for the app's call: 30 times
   faster.
 
-**The reranker stays the default for now.** The evidence is mixed and comes from one dataset of
-scientific claims, while the reranker was trained on everyday web questions, which may be closer
-to what users ask. Whether to drop it is the next thing to test on a second dataset.
+SciFact is a set of scientific claims, while the reranker was trained on everyday web questions,
+which may be closer to what users ask. So the same question was put to a second dataset: FiQA's
+648 test questions, taken from a finance forum, over its 57,600 non-empty passages. The rule, fixed
+before running (`evaluation/reranker_fiqa.py`): the app drops the reranker only if vector search
+alone is clearly better, with the interval above 0; otherwise the reranker stays. FiQA has no
+questions without an answer, so the cut-off is off on both sides.
+
+| FiQA, 648 test questions | Hit@3 | Median time per question |
+|---|---|---|
+| Vector search alone | 53.7% | 45 ms |
+| The app's call, no cut-off | 51.1% | 455 ms |
+| Difference | +2.6 (−0.3 to +5.6) | |
+
+**The reranker stays the default**, because the interval includes 0, so there may be no
+difference. Still, without a cut-off, vector search alone came out ahead on all three sets of
+questions: SciFact training claims +3.1 points, SciFact test claims +0.7, FiQA +2.6. Only the
+first is clearly above 0, and the training claims were used to choose the embedding model, which
+favours vector search there. With the app's cut-off, the SciFact test claims went the other way
+(−2.7, interval −6.7 to +1.3).
+
+- The reranker is not short of candidates. A right passage is among the app's candidates (up to
+  18) for 70.1% of the questions, yet the 3 it keeps hold one for 51.1%.
+- 54 questions got a right passage only from vector search, 37 only from the app's call.
+- Vector search alone is about 10 times faster here.
+- Both sides search ChromaDB, as the app does. Its search is approximate, which is probably why
+  vector search gets 53.7% here against 54.3% for the exact search in the embedding model check
+  (the two disagree on 6 questions).
+
+**A bug found by this check.** Above about 32,000 chunks, ChromaDB refuses to return the whole
+index in one request. Keyword search, the document list and deleting a document all asked for
+that, so they failed on large indexes. They now read in pages of 5,000, and a test covers the real
+limit with 33,000 chunks. The first run of this check stopped on that bug before any question was
+scored; it was then fixed and the check run again.
 
 **A larger reranker did not help either.** Two candidates went into the app's call without the
 cut-off, on the 809 training claims. The rule, fixed before running: switch only if the paired
@@ -217,6 +247,7 @@ python -m evaluation.compare dense dense --metric hit3 \
 python -m evaluation.cutoff_tuning                          # cut-off table, about 40 min
 python -m evaluation.dense_cutoff                           # vector search with a cut-off, about 8 min
 python -m evaluation.reranker_check                         # larger rerankers, about 75 min
+python -m evaluation.reranker_fiqa                          # reranker on FiQA, about 35 min
 ```
 
 Results for the old embedding model: `python -m evaluation.retrieval_eval --embedder all-MiniLM-L6-v2`.

@@ -55,6 +55,9 @@ EMBEDDERS = {
 }
 DEFAULT_EMBEDDER = "bge-small-en-v1.5"
 RERANKER = ("cross-encoder/ms-marco-MiniLM-L-6-v2", "233902d25c440f23af6f7d6e94d2946bac0bee0a")
+# ChromaDB cannot return a whole large collection in one request ("too many SQL variables",
+# above about 32,000 chunks), so full reads go in pages of this size.
+CHROMA_PAGE = 5000
 
 
 def load_reranker(repo: str = RERANKER[0], revision: str = RERANKER[1],
@@ -1264,6 +1267,28 @@ class RAGEngine:
             [item["meta"] for item in budget_results],
         )
 
+    def _chroma_all(self, include: List[str]) -> Dict[str, List]:
+        """Every stored chunk's id and the fields in *include*, read in pages.
+
+        Metadata missing for a chunk comes back as an empty dict, so the lists stay aligned.
+        """
+        out: Dict[str, List] = {"ids": [], **{k: [] for k in include}}
+        offset = 0
+        while True:   # until a page comes back short, so chunks added meanwhile are not missed
+            page = self.collection.get(include=include, limit=CHROMA_PAGE, offset=offset)
+            out["ids"].extend(page["ids"])
+            for k in include:
+                values = page.get(k)
+                if values is None:
+                    values = [None] * len(page["ids"])
+                out[k].extend(values)
+            if len(page["ids"]) < CHROMA_PAGE:
+                break
+            offset += CHROMA_PAGE
+        if "metadatas" in out:
+            out["metadatas"] = [m or {} for m in out["metadatas"]]
+        return out
+
     # ------------------------------------------------------------------
     # BM25 keyword search
     # ------------------------------------------------------------------
@@ -1307,12 +1332,9 @@ class RAGEngine:
                 bm25 = self._bm25_cache["bm25"]
             else:
                 # Cache miss - rebuild BM25 index
-                all_data = self.collection.get(
-                    include=["documents", "metadatas"],
-                    limit=total,
-                )
-                corpus = all_data.get("documents", [])
-                metas = all_data.get("metadatas", []) or [{}] * len(corpus)
+                all_data = self._chroma_all(["documents", "metadatas"])
+                corpus = all_data["documents"]
+                metas = all_data["metadatas"]
                 if not corpus:
                     return [], []
                 tokenized_corpus = [bm25_tokens(doc) for doc in corpus]
@@ -1384,11 +1406,9 @@ class RAGEngine:
         total = self.collection.count()
         if total == 0:
             return []
-        all_data = self.collection.get(
-            include=["documents", "metadatas"], limit=total
-        )
-        docs = all_data.get("documents", [])
-        meta_list = all_data.get("metadatas", []) or [{}] * len(docs)
+        all_data = self._chroma_all(["documents", "metadatas"])
+        docs = all_data["documents"]
+        meta_list = all_data["metadatas"]
         source_info = {}
         for doc, meta in zip(docs, meta_list):
             src = meta.get("source", "unknown")
@@ -1446,9 +1466,7 @@ class RAGEngine:
         if total == 0:
             return f"No chunks found for '{source_name}'"
 
-        all_data = self.collection.get(
-            include=["metadatas"], limit=total
-        )
+        all_data = self._chroma_all(["metadatas"])
         ids_to_delete = [
             doc_id
             for doc_id, meta in zip(
