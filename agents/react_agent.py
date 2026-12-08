@@ -53,11 +53,17 @@ class WebRetriever:
             link = block.find("a", class_="result__url")
             if not title or not snippet:
                 continue
+            title_text = title.get_text(strip=True)
+            snippet_text = snippet.get_text(strip=True)
+            if not title_text or not snippet_text:
+                continue
+            displayed_url = link.get_text(strip=True) if link else ""
+            url = ((link.get("href", "") if link else "") or title.get("href", "") or displayed_url)
             results.append(
                 {
-                    "title": title.get_text(strip=True),
-                    "snippet": snippet.get_text(strip=True),
-                    "url": link.get("href", "") if link else "",
+                    "title": title_text,
+                    "snippet": snippet_text,
+                    "url": url,
                 }
             )
             if len(results) >= self.max_results:

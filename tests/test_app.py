@@ -315,3 +315,62 @@ async def test_chat_unicode_question(client):
             "question": "Açıklayınız: 日本語 и русский 🎉",
         })
         assert response.status_code == 200
+
+
+def test_web_results_read_real_links_and_skip_blank_results(monkeypatch):
+    rag_engine = type(sys)("rag_engine")
+    rag_engine.RAGEngine = object
+    monkeypatch.setitem(sys.modules, "rag_engine", rag_engine)
+    from agents.react_agent import WebRetriever
+
+    html = """
+    <div class="result">
+      <a class="result__a" href="https://example.com/page">Example</a>
+      <a class="result__snippet">A useful result.</a>
+      <a class="result__url">example.com/page</a>
+    </div>
+    <div class="result"><a class="result__a"></a></div>
+    <div class="result">
+      <a class="result__a" href="https://example.com/second">Second</a>
+      <a class="result__snippet">Another result.</a>
+      <a class="result__url">example.com/second</a>
+    </div>
+    """
+
+    class Response:
+        text = html
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr("agents.react_agent.requests.get", lambda *args, **kwargs: Response())
+    results = WebRetriever(max_results=3).search("example")
+
+    assert results == [
+        {"title": "Example", "snippet": "A useful result.", "url": "https://example.com/page"},
+        {"title": "Second", "snippet": "Another result.", "url": "https://example.com/second"},
+    ]
+
+
+def test_web_results_use_displayed_url_when_link_href_is_missing(monkeypatch):
+    rag_engine = type(sys)("rag_engine")
+    rag_engine.RAGEngine = object
+    monkeypatch.setitem(sys.modules, "rag_engine", rag_engine)
+    from agents.react_agent import WebRetriever
+
+    html = """
+    <div class="result">
+      <a class="result__a">Example</a>
+      <a class="result__snippet">A useful result.</a>
+      <a class="result__url">example.com/page</a>
+    </div>
+    """
+
+    class Response:
+        text = html
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr("agents.react_agent.requests.get", lambda *args, **kwargs: Response())
+    assert WebRetriever().search("example")[0]["url"] == "example.com/page"
