@@ -154,17 +154,25 @@ class ReactAgent:
     def _answer_prompt(self, question: str, context: str) -> str:
         return (
             "Answer using ONLY the context below."
-            " If missing, say you don't have enough info.\n\n"
+            " If missing, say you don't have enough info."
+            " Cite claims with [RAG n] or [WEB n], using labels shown in Context.\n\n"
             f"Context:\n{context}\n\n"
             f"Question: {question}\n\n"
             "Answer:"
         )
 
     def _rag_search(self, query: str, top_k: int = 3) -> str:
-        chunks, _metas = self.rag_engine.retrieve(query, top_k=top_k)
+        chunks, metas = self.rag_engine.retrieve(query, top_k=top_k)
         if not chunks:
             return "[RAG] No relevant documents found."
-        return "\n\n".join(f"[RAG {i+1}] {c}" for i, c in enumerate(chunks))
+        metas = metas or []
+        labeled = []
+        for i, chunk in enumerate(chunks):
+            meta = metas[i] if i < len(metas) and metas[i] else {}
+            source = meta.get("source") or meta.get("filename") or meta.get("file_name") or meta.get("document")
+            source = source or "unknown source"
+            labeled.append(f"[RAG {i+1}] Source: {source}\n{chunk}")
+        return "\n\n".join(labeled)
 
     def _web_search(self, query: str) -> str:
         if not self.web:

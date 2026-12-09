@@ -499,3 +499,22 @@ def test_rag_streaming_handles_think_tags_split_across_chunks(monkeypatch):
 
     assert tokens == ["a", "b"]
     assert thinking == ["secret"]
+
+
+def test_rag_context_labels_sources_and_answer_prompt_requires_citations(monkeypatch):
+    rag_engine = type(sys)("rag_engine")
+    rag_engine.RAGEngine = object
+    monkeypatch.setitem(sys.modules, "rag_engine", rag_engine)
+    from agents.react_agent import ReactAgent
+
+    class FakeRAG:
+        def retrieve(self, query, top_k=3):
+            return (["Relevant passage"], [{"source": "notes.txt"}])
+
+    agent = ReactAgent(FakeRAG(), object())
+    context = agent._rag_search("question")
+    answer_prompt = agent._answer_prompt("question", context)
+
+    assert "[RAG 1] Source: notes.txt\nRelevant passage" in context
+    assert "[RAG n]" in answer_prompt
+    assert "[WEB n]" in answer_prompt
