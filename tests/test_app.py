@@ -480,3 +480,22 @@ def test_llm_streaming_handles_think_tags_split_across_chunks(monkeypatch):
 
     assert tokens == ["a", "b"]
     assert thinking == ["secret"]
+
+
+def test_rag_streaming_handles_think_tags_split_across_chunks(monkeypatch):
+    import ollama
+    from llm_client import OllamaClient
+
+    chunks = [
+        {"response": "a<th"},
+        {"response": "ink>sec"},
+        {"response": "ret</th"},
+        {"response": "ink>b"},
+    ]
+    monkeypatch.setattr(ollama, "generate", lambda **kwargs: iter(chunks))
+    events = list(OllamaClient().generate_answer_stream("question", []))
+    tokens = [event["token"] for event in events if "token" in event]
+    thinking = [event["thinking"] for event in events if "thinking" in event]
+
+    assert tokens == ["a", "b"]
+    assert thinking == ["secret"]
