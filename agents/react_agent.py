@@ -5,18 +5,77 @@
 3) Answer using gathered context
 """
 
+from html.parser import HTMLParser
 import os
 import sys
 from typing import Dict, Generator, List, Optional
 
 import requests
-from bs4 import BeautifulSoup
 
 # Add src to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from rag_engine import RAGEngine
 from llm_client import OllamaClient, sanitize_input
+
+
+class _WebResultsParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.results: List[Dict[str, str]] = []
+        self.result: Optional[Dict[str, str]] = None
+        self.field: Optional[str] = None
+        self.field_tag: Optional[str] = None
+        self.field_div_depth = 0
+        self.div_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        classes = (attributes.get("class") or "").split()
+        if tag == "div":
+            if self.result is None and "result" in classes:
+                self.result = {"title": "", "snippet": "", "url_display": "", "title_href": "", "url_href": ""}
+                self.div_depth = 1
+            elif self.result is not None:
+                self.div_depth += 1
+        if self.result is None:
+            return
+        if tag == "a" and "result__a" in classes:
+            self._start_field("title", tag)
+            self.result["title_href"] = attributes.get("href") or ""
+        elif "result__snippet" in classes and tag in ("a", "div"):
+            self._start_field("snippet", tag)
+        elif tag == "a" and "result__url" in classes:
+            self._start_field("url_display", tag)
+            self.result["url_href"] = attributes.get("href") or ""
+
+    def _start_field(self, name: str, tag: str) -> None:
+        self.field = name
+        self.field_tag = tag
+        self.field_div_depth = self.div_depth
+
+    def handle_data(self, data: str) -> None:
+        if self.result is not None and self.field is not None:
+            self.result[self.field] += data
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.result is None:
+            return
+        if tag == self.field_tag and (tag != "div" or self.div_depth == self.field_div_depth):
+            self.field = None
+            self.field_tag = None
+        if tag == "div":
+            self.div_depth -= 1
+            if self.div_depth == 0:
+                result = self.result
+                self.result = None
+                self.field = None
+                self.field_tag = None
+                title = result["title"].strip()
+                snippet = result["snippet"].strip()
+                if title and snippet:
+                    url = (result["url_href"].strip() or result["title_href"].strip() or result["url_display"].strip())
+                    self.results.append({"title": title, "snippet": snippet, "url": url})
 
 
 class WebRetriever:
@@ -45,25 +104,10 @@ class WebRetriever:
         except Exception:
             return []
 
-        soup = BeautifulSoup(response.text, "html.parser")
-        results: List[Dict[str, str]] = []
-        for block in soup.find_all("div", class_="result"):
-            title = block.find("a", class_="result__a")
-            snippet = block.find("a", class_="result__snippet")
-            link = block.find("a", class_="result__url")
-            if not title or not snippet:
-                continue
-            results.append(
-                {
-                    "title": title.get_text(strip=True),
-                    "snippet": snippet.get_text(strip=True),
-                    "url": link.get("href", "") if link else "",
-                }
-            )
-            if len(results) >= self.max_results:
-                break
-
-        return results
+        parser = _WebResultsParser()
+        parser.feed(response.text)
+        parser.close()
+        return parser.results[: self.max_results]
 
 
 class ReactAgent:
