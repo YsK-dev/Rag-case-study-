@@ -226,9 +226,15 @@ class ReactAgent:
 
         final_prompt = self._answer_prompt(question, "\n".join(context_parts))
         if stream:
-            for token in self.llm_client.chat_stream(final_prompt, temperature=temperature):
-                yield token
-            yield {"finished": True}
+            answer_parts = []
+            for event in self.llm_client.chat_stream(final_prompt, temperature=temperature):
+                if isinstance(event, str):
+                    event = {"token": event}
+                token = event.get("token", "")
+                if token:
+                    answer_parts.append(token)
+                yield event
+            yield {"answer": "".join(answer_parts), "finished": True}
             return
 
         answer = self.llm_client.chat(final_prompt, temperature=temperature)

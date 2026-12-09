@@ -3,6 +3,66 @@ import re
 from typing import List, Optional, Generator, Tuple, Dict
 
 
+def _partial_tag_suffix(text: str, tag: str) -> int:
+    longest = min(len(text), len(tag) - 1)
+    for size in range(longest, 0, -1):
+        if tag.startswith(text[-size:]):
+            return size
+    return 0
+
+
+def _thinking_events(stream):
+    in_thinking = False
+    thinking_buffer = ""
+    pending = ""
+
+    for chunk in stream:
+        if 'response' not in chunk:
+            continue
+        pending += chunk['response']
+        while True:
+            if not in_thinking:
+                open_pos = pending.find('<think>')
+                if open_pos == -1:
+                    keep = _partial_tag_suffix(pending, '<think>')
+                    output_len = len(pending) - keep
+                    if output_len:
+                        yield {'token': pending[:output_len]}
+                        pending = pending[output_len:]
+                    break
+                if open_pos:
+                    yield {'token': pending[:open_pos]}
+                    pending = pending[open_pos:]
+                pending = pending[len('<think>'):]
+                in_thinking = True
+                continue
+
+            close_pos = pending.find('</think>')
+            if close_pos == -1:
+                keep = _partial_tag_suffix(pending, '</think>')
+                thinking_len = len(pending) - keep
+                if thinking_len:
+                    thinking_buffer += pending[:thinking_len]
+                    pending = pending[thinking_len:]
+                if len(thinking_buffer) > 100:
+                    yield {'thinking': thinking_buffer}
+                    thinking_buffer = ""
+                break
+            thinking_buffer += pending[:close_pos]
+            pending = pending[close_pos + len('</think>'):]
+            if thinking_buffer:
+                yield {'thinking': thinking_buffer}
+                thinking_buffer = ""
+            in_thinking = False
+
+    if in_thinking:
+        thinking_buffer += pending
+        if thinking_buffer:
+            yield {'thinking': thinking_buffer}
+    elif pending:
+        yield {'token': pending}
+
+
 # --------------- Guardrails / prompt injection detection ---------------
 
 _INJECTION_PATTERNS = [
@@ -204,60 +264,7 @@ Answer:"""
                 }
             )
             
-            in_thinking = False
-            thinking_buffer = ""
-            
-            for chunk in stream:
-                if 'response' in chunk:
-                    token = chunk['response']
-                    
-                    # Check for thinking tags (qwen3 uses <think>...</think>)
-                    if '<think>' in token:
-                        in_thinking = True
-                        parts = token.split('<think>', 1)
-                        if parts[0]:
-                            yield {'token': parts[0]}
-                        remainder = parts[1] if len(parts) > 1 else ""
-                        
-                        # Check if closing tag is also in this chunk
-                        if '</think>' in remainder:
-                            in_thinking = False
-                            close_parts = remainder.split('</think>', 1)
-                            thinking_buffer += close_parts[0]
-                            if thinking_buffer:
-                                yield {'thinking': thinking_buffer}
-                                thinking_buffer = ""
-                            if len(close_parts) > 1 and close_parts[1]:
-                                yield {'token': close_parts[1]}
-                            continue
-                        
-                        if remainder:
-                            thinking_buffer += remainder
-                        continue
-                    
-                    if '</think>' in token:
-                        in_thinking = False
-                        parts = token.split('</think>', 1)
-                        thinking_buffer += parts[0]
-                        if thinking_buffer:
-                            yield {'thinking': thinking_buffer}
-                            thinking_buffer = ""
-                        if len(parts) > 1 and parts[1]:
-                            yield {'token': parts[1]}
-                        continue
-                    
-                    if in_thinking:
-                        thinking_buffer += token
-                        # Yield thinking tokens progressively for long thinking
-                        if len(thinking_buffer) > 100:
-                            yield {'thinking': thinking_buffer}
-                            thinking_buffer = ""
-                    else:
-                        yield {'token': token}
-            
-            # Yield any remaining thinking
-            if thinking_buffer:
-                yield {'thinking': thinking_buffer}
+            yield from _thinking_events(stream)
                     
         except Exception as e:
             yield {'token': f"Error: {str(e)}"}
@@ -327,57 +334,7 @@ Answer:"""
                 }
             )
             
-            in_thinking = False
-            thinking_buffer = ""
-            
-            for chunk in stream:
-                if 'response' in chunk:
-                    token = chunk['response']
-                    
-                    if '<think>' in token:
-                        in_thinking = True
-                        parts = token.split('<think>', 1)
-                        if parts[0]:
-                            yield {'token': parts[0]}
-                        remainder = parts[1] if len(parts) > 1 else ""
-                        
-                        # Check if closing tag is also in this chunk
-                        if '</think>' in remainder:
-                            in_thinking = False
-                            close_parts = remainder.split('</think>', 1)
-                            thinking_buffer += close_parts[0]
-                            if thinking_buffer:
-                                yield {'thinking': thinking_buffer}
-                                thinking_buffer = ""
-                            if len(close_parts) > 1 and close_parts[1]:
-                                yield {'token': close_parts[1]}
-                            continue
-                        
-                        if remainder:
-                            thinking_buffer += remainder
-                        continue
-                    
-                    if '</think>' in token:
-                        in_thinking = False
-                        parts = token.split('</think>', 1)
-                        thinking_buffer += parts[0]
-                        if thinking_buffer:
-                            yield {'thinking': thinking_buffer}
-                            thinking_buffer = ""
-                        if len(parts) > 1 and parts[1]:
-                            yield {'token': parts[1]}
-                        continue
-                    
-                    if in_thinking:
-                        thinking_buffer += token
-                        if len(thinking_buffer) > 100:
-                            yield {'thinking': thinking_buffer}
-                            thinking_buffer = ""
-                    else:
-                        yield {'token': token}
-            
-            if thinking_buffer:
-                yield {'thinking': thinking_buffer}
+            yield from _thinking_events(stream)
                 
         except Exception as e:
             yield {'token': f"Error: {str(e)}"}

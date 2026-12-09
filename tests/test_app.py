@@ -428,3 +428,74 @@ def test_web_results_url_precedence_and_blank_fallback(monkeypatch):
     results = WebRetriever(max_results=2).search("example")
     assert results[0]["url"] == "https://example.com/result"
     assert results[1]["url"] == "https://example.com/second-title"
+
+
+def test_streaming_returns_tokens_and_complete_answer(monkeypatch):
+    rag_engine = type(sys)("rag_engine")
+    rag_engine.RAGEngine = object
+    monkeypatch.setitem(sys.modules, "rag_engine", rag_engine)
+
+    from agents.react_agent import ReactAgent
+
+    class FakeRAG:
+        def retrieve(self, query, top_k=3):
+            return (["Relevant context"], [{"source": "doc"}])
+
+    class FakeLLM:
+        def __init__(self):
+            self.decisions = ["ACTION=RAG", "ACTION=ANSWER"]
+
+        def chat(self, query, temperature=0.7):
+            return self.decisions.pop(0)
+
+        def chat_stream(self, query, temperature=0.7):
+            yield {"thinking": "internal reasoning"}
+            yield {"token": "Hello"}
+            yield {"token": " world"}
+
+    monkeypatch.setattr("agents.react_agent.sanitize_input", lambda value: (value, True))
+    events = list(ReactAgent(FakeRAG(), FakeLLM()).run("question", stream=True))
+    tokens = [event["token"] for event in events if "token" in event]
+    finished = next(event for event in events if event.get("finished"))
+
+    assert tokens == ["Hello", " world"]
+    assert finished["answer"] == "Hello world"
+    assert all(isinstance(event, dict) for event in events)
+
+
+def test_llm_streaming_handles_think_tags_split_across_chunks(monkeypatch):
+    import ollama
+    from llm_client import OllamaClient
+
+    chunks = [
+        {"response": "a<th"},
+        {"response": "ink>sec"},
+        {"response": "ret</th"},
+        {"response": "ink>b"},
+    ]
+    monkeypatch.setattr(ollama, "generate", lambda **kwargs: iter(chunks))
+    events = list(OllamaClient().chat_stream("question"))
+    tokens = [event["token"] for event in events if "token" in event]
+    thinking = [event["thinking"] for event in events if "thinking" in event]
+
+    assert tokens == ["a", "b"]
+    assert thinking == ["secret"]
+
+
+def test_rag_streaming_handles_think_tags_split_across_chunks(monkeypatch):
+    import ollama
+    from llm_client import OllamaClient
+
+    chunks = [
+        {"response": "a<th"},
+        {"response": "ink>sec"},
+        {"response": "ret</th"},
+        {"response": "ink>b"},
+    ]
+    monkeypatch.setattr(ollama, "generate", lambda **kwargs: iter(chunks))
+    events = list(OllamaClient().generate_answer_stream("question", []))
+    tokens = [event["token"] for event in events if "token" in event]
+    thinking = [event["thinking"] for event in events if "thinking" in event]
+
+    assert tokens == ["a", "b"]
+    assert thinking == ["secret"]
