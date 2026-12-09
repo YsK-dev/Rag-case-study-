@@ -26,6 +26,7 @@ class _WebResultsParser(HTMLParser):
         self.result: Optional[Dict[str, str]] = None
         self.field: Optional[str] = None
         self.field_tag: Optional[str] = None
+        self.field_div_depth = 0
         self.div_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -51,6 +52,7 @@ class _WebResultsParser(HTMLParser):
     def _start_field(self, name: str, tag: str) -> None:
         self.field = name
         self.field_tag = tag
+        self.field_div_depth = self.div_depth
 
     def handle_data(self, data: str) -> None:
         if self.result is not None and self.field is not None:
@@ -59,7 +61,7 @@ class _WebResultsParser(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if self.result is None:
             return
-        if tag == self.field_tag:
+        if tag == self.field_tag and (tag != "div" or self.div_depth == self.field_div_depth):
             self.field = None
             self.field_tag = None
         if tag == "div":
@@ -72,7 +74,7 @@ class _WebResultsParser(HTMLParser):
                 title = result["title"].strip()
                 snippet = result["snippet"].strip()
                 if title and snippet:
-                    url = result["url_href"] or result["title_href"] or result["url_display"].strip()
+                    url = (result["url_href"].strip() or result["title_href"].strip() or result["url_display"].strip())
                     self.results.append({"title": title, "snippet": snippet, "url": url})
 
 
