@@ -38,6 +38,9 @@ class DummyLLMClient:
         self.model = model
         self.last_thinking = ""
 
+    def is_ready(self) -> bool:
+        return True
+
     def generate_answer(self, *_args, **_kwargs):
         return "Test response", ""
 

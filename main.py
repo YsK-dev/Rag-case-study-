@@ -13,9 +13,12 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, conint, confloat
 import logging
+import threading
 import time
 import json
 from typing import Optional, List, Dict
+
+from metrics import GENERATION_SECONDS, RETRIEVAL_SECONDS, MetricsMiddleware, metrics_response
 
 # Detect test mode BEFORE heavy imports to avoid loading models
 TESTING = os.getenv("RAG_TESTING") == "1"
@@ -29,7 +32,11 @@ else:
 
 # Project paths
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
+# RAG_DATA_DIR puts everything the app writes (uploads, history, search indexes) in one folder, so
+# a container needs a single volume. Without it, the files stay where they always were.
+_data_dir = os.getenv("RAG_DATA_DIR")
+DATA_DIR = Path(_data_dir) if _data_dir else BASE_DIR / "data"
+INDEX_DIR = DATA_DIR if _data_dir else BASE_DIR
 UPLOAD_DIR = DATA_DIR / "uploads"
 STATIC_DIR = BASE_DIR / "static"
 
@@ -40,12 +47,13 @@ SUPPORTED_EXTENSIONS = {
     ".html", ".htm", ".pptx",
 }
 
-# Setup logging
+# Setup logging. An empty RAG_LOG_FILE logs to the console only, which is what containers expect.
+LOG_FILE = os.getenv("RAG_LOG_FILE", "rag_system.log")
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('rag_system.log'),
+        *([logging.FileHandler(LOG_FILE)] if LOG_FILE else []),
         logging.StreamHandler()
     ]
 )
@@ -67,6 +75,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.add_middleware(MetricsMiddleware)
+
+# Uploads and deletes run in worker threads; one at a time, so two never change the indexes together.
+_ingest_lock = threading.Lock()
 
 # Model registry – each entry describes an Ollama model available to the frontend
 MODEL_REGISTRY = {
@@ -110,7 +123,7 @@ if TESTING:
 else:
     print("Initializing RAG Engine (ChromaDB)...")
     rag_engine_chroma = RAGEngine(
-        db_path=str(BASE_DIR / "chroma_db_web"),
+        db_path=str(INDEX_DIR / "chroma_db_web"),
         collection_name="web_docs",
         backend="chroma",
     )
@@ -120,7 +133,7 @@ else:
     try:
         print("Initializing RAG Engine (FAISS)...")
         rag_engine_faiss = RAGEngine(
-            db_path=str(BASE_DIR / "faiss_db"),
+            db_path=str(INDEX_DIR / "faiss_db"),
             backend="faiss",
             embedding_model=rag_engine_chroma.embedding_model,
             reranker=rag_engine_chroma.reranker,
@@ -317,6 +330,18 @@ async def health_check():
     """Health check endpoint"""
     return {"status": "healthy", "model": llm_client.model}
 
+@app.get("/api/ready")
+def readiness_check():
+    """Can this server answer questions now? 503 until the default language model is available."""
+    if not llm_client.is_ready():
+        raise HTTPException(status_code=503, detail=f"Language model {llm_client.model} is not available")
+    return {"status": "ready", "model": llm_client.model}
+
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+    """Request, search and answer timings in the Prometheus text format."""
+    return metrics_response()
+
 @app.get("/api/vector-stores")
 async def vector_stores():
     """Return available vector store backends and their stats."""
@@ -396,6 +421,7 @@ def generate_sse_stream(
             source_filter=effective_filter,
         )
         retrieval_time = time.time() - retrieval_start
+        RETRIEVAL_SECONDS.observe(retrieval_time)
         
         logger.info(f"Retrieved {len(context_chunks)} chunks in {retrieval_time:.2f}s (backend={vector_store})")
         
@@ -436,6 +462,7 @@ def generate_sse_stream(
                 llm_thinking += result['thinking']
                 yield f"data: {json.dumps({'thinking': result['thinking']})}\n\n"
         generation_time = time.time() - generation_start
+        GENERATION_SECONDS.labels(model_name).observe(generation_time)
 
         # Persist conversation turn
         _append_history(conversation_id, "user", question)
@@ -492,8 +519,10 @@ def generate_sse_stream(
         yield f"data: {json.dumps({'error': str(e)})}\n\n"
         yield "data: [DONE]\n\n"
 
+# Plain "def": FastAPI runs it in a worker thread. As "async def" it blocked the whole server while
+# the model was writing, health checks included.
 @app.post("/api/chat")
-async def chat(request: ChatRequest):
+def chat(request: ChatRequest):
     """
     Answer questions using RAG with optional streaming.
     Supports multi-turn conversations, guardrails, source filtering.
@@ -555,6 +584,7 @@ async def chat(request: ChatRequest):
             source_filter=effective_filter,
         )
         retrieval_time = time.time() - retrieval_start
+        RETRIEVAL_SECONDS.observe(retrieval_time)
         
         logger.info(f"Retrieved {len(context_chunks)} chunks in {retrieval_time:.2f}s (backend={request.vector_store})")
         
@@ -594,6 +624,7 @@ async def chat(request: ChatRequest):
             cleaned_question, context_chunks, request.temperature, chat_history, model=model_name
         )
         generation_time = time.time() - generation_start
+        GENERATION_SECONDS.labels(model_name).observe(generation_time)
         
         total_time = time.time() - start_time
         logger.info(f"Answer generated in {generation_time:.2f}s (total: {total_time:.2f}s)")
@@ -666,22 +697,23 @@ async def list_documents(vector_store: str = "chroma"):
     return {"documents": docs, "vector_store": vector_store}
 
 @app.delete("/api/documents/{filename}")
-async def delete_document_endpoint(filename: str, vector_store: str = "chroma"):
+def delete_document_endpoint(filename: str, vector_store: str = "chroma"):
     """Delete a document and all its chunks from the vector store."""
     safe_name = Path(filename).name
     engine = rag_engines.get(vector_store, rag_engine)
-    result = engine.delete_document(safe_name)
+    with _ingest_lock:
+        result = engine.delete_document(safe_name)
 
-    # Also delete from the other backend
-    other = "faiss" if vector_store == "chroma" else "chroma"
-    other_engine = rag_engines.get(other)
-    if other_engine:
-        other_engine.delete_document(safe_name)
+        # Also delete from the other backend
+        other = "faiss" if vector_store == "chroma" else "chroma"
+        other_engine = rag_engines.get(other)
+        if other_engine:
+            other_engine.delete_document(safe_name)
 
-    # Optionally remove file from uploads
-    file_path = UPLOAD_DIR / safe_name
-    if file_path.exists():
-        os.remove(file_path)
+        # Optionally remove file from uploads
+        file_path = UPLOAD_DIR / safe_name
+        if file_path.exists():
+            os.remove(file_path)
 
     return {"status": "success", "message": result}
 
@@ -763,7 +795,7 @@ async def get_document(filename: str):
     )
 
 @app.post("/api/upload")
-async def upload_document(file: UploadFile = File(...)):
+def upload_document(file: UploadFile = File(...)):
     """
     Upload and ingest a document (PDF, DOCX, XLSX, CSV, TXT, MD, HTML, PPTX)
     """
@@ -787,27 +819,28 @@ async def upload_document(file: UploadFile = File(...)):
         
         file_path = UPLOAD_DIR / safe_name
         
-        # Delete old chunks if re-uploading (prevents duplicates)
-        rag_engine_chroma.delete_document(safe_name)
-        if rag_engine_faiss is not None:
-            rag_engine_faiss.delete_document(safe_name)
+        with _ingest_lock:
+            # Delete old chunks if re-uploading (prevents duplicates)
+            rag_engine_chroma.delete_document(safe_name)
+            if rag_engine_faiss is not None:
+                rag_engine_faiss.delete_document(safe_name)
         
-        file_size = 0
+            file_size = 0
         
-        with open(file_path, "wb") as buffer:
-            content = await file.read()
-            file_size = len(content)
-            buffer.write(content)
+            with open(file_path, "wb") as buffer:
+                content = file.file.read()
+                file_size = len(content)
+                buffer.write(content)
         
-        logger.info(f"File saved to: {file_path}")
+            logger.info(f"File saved to: {file_path}")
         
-        # Ingest the document into available backends
-        ingest_start = time.time()
-        result_chroma = rag_engine_chroma.ingest_file(file_path)
-        if rag_engine_faiss is not None:
-            rag_engine_faiss.ingest_file(file_path)
-        ingest_time = time.time() - ingest_start
-        
+            # Ingest the document into available backends
+            ingest_start = time.time()
+            result_chroma = rag_engine_chroma.ingest_file(file_path)
+            if rag_engine_faiss is not None:
+                rag_engine_faiss.ingest_file(file_path)
+            ingest_time = time.time() - ingest_start
+
         # Use the chroma result as the primary message
         result = result_chroma
         

@@ -51,6 +51,14 @@ class OllamaClient:
         self.model = model
         self.last_thinking = ""  # Store thinking from last generation
 
+    def is_ready(self) -> bool:
+        """True when the Ollama server answers and has the default model."""
+        try:
+            ollama.show(self.model)
+            return True
+        except Exception:
+            return False
+
     # ----------------------------------------------------------------
     #  Prompt builders
     # ----------------------------------------------------------------
