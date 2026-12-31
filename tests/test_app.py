@@ -315,3 +315,187 @@ async def test_chat_unicode_question(client):
             "question": "Açıklayınız: 日本語 и русский 🎉",
         })
         assert response.status_code == 200
+
+
+def test_web_results_read_real_links_and_skip_blank_results(monkeypatch):
+    rag_engine = type(sys)("rag_engine")
+    rag_engine.RAGEngine = object
+    monkeypatch.setitem(sys.modules, "rag_engine", rag_engine)
+    from agents.react_agent import WebRetriever
+
+    html = """
+    <div class="result">
+      <a class="result__a" href="https://example.com/page">Example</a>
+      <a class="result__snippet">A useful result.</a>
+      <a class="result__url">example.com/page</a>
+    </div>
+    <div class="result"><a class="result__a"></a></div>
+    <div class="result">
+      <a class="result__a" href="https://example.com/second">Second</a>
+      <a class="result__snippet">Another result.</a>
+      <a class="result__url">example.com/second</a>
+    </div>
+    """
+
+    class Response:
+        text = html
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr("agents.react_agent.requests.get", lambda *args, **kwargs: Response())
+    results = WebRetriever(max_results=3).search("example")
+
+    assert results == [
+        {"title": "Example", "snippet": "A useful result.", "url": "https://example.com/page"},
+        {"title": "Second", "snippet": "Another result.", "url": "https://example.com/second"},
+    ]
+
+
+def test_web_results_use_displayed_url_when_link_href_is_missing(monkeypatch):
+    rag_engine = type(sys)("rag_engine")
+    rag_engine.RAGEngine = object
+    monkeypatch.setitem(sys.modules, "rag_engine", rag_engine)
+    from agents.react_agent import WebRetriever
+
+    html = """
+    <div class="result">
+      <a class="result__a">Example</a>
+      <a class="result__snippet">A useful result.</a>
+      <a class="result__url">example.com/page</a>
+    </div>
+    """
+
+    class Response:
+        text = html
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr("agents.react_agent.requests.get", lambda *args, **kwargs: Response())
+    assert WebRetriever().search("example")[0]["url"] == "example.com/page"
+
+
+def test_web_results_keep_text_after_nested_snippet_markup(monkeypatch):
+    rag_engine = type(sys)("rag_engine")
+    rag_engine.RAGEngine = object
+    monkeypatch.setitem(sys.modules, "rag_engine", rag_engine)
+    from agents.react_agent import WebRetriever
+
+    html = """
+    <div class="result">
+      <a class="result__a" href="https://example.com/page">Example</a>
+      <div class="result__snippet">A <div>nested</div> result.</div>
+    </div>
+    """
+
+    class Response:
+        text = html
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr("agents.react_agent.requests.get", lambda *args, **kwargs: Response())
+    assert WebRetriever().search("example")[0]["snippet"] == "A nested result."
+
+
+def test_web_results_url_precedence_and_blank_fallback(monkeypatch):
+    rag_engine = type(sys)("rag_engine")
+    rag_engine.RAGEngine = object
+    monkeypatch.setitem(sys.modules, "rag_engine", rag_engine)
+    from agents.react_agent import WebRetriever
+
+    html = """
+    <div class="result">
+      <a class="result__a" href="https://example.com/title">Example</a>
+      <a class="result__snippet">A useful result.</a>
+      <a class="result__url" href="https://example.com/result">example.com/result</a>
+    </div>
+    <div class="result">
+      <a class="result__a" href="https://example.com/second-title">Second</a>
+      <a class="result__snippet">Another result.</a>
+      <a class="result__url" href="   ">example.com/second</a>
+    </div>
+    """
+
+    class Response:
+        text = html
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr("agents.react_agent.requests.get", lambda *args, **kwargs: Response())
+    results = WebRetriever(max_results=2).search("example")
+    assert results[0]["url"] == "https://example.com/result"
+    assert results[1]["url"] == "https://example.com/second-title"
+
+
+def test_streaming_returns_tokens_and_complete_answer(monkeypatch):
+    rag_engine = type(sys)("rag_engine")
+    rag_engine.RAGEngine = object
+    monkeypatch.setitem(sys.modules, "rag_engine", rag_engine)
+
+    from agents.react_agent import ReactAgent
+
+    class FakeRAG:
+        def retrieve(self, query, top_k=3):
+            return (["Relevant context"], [{"source": "doc"}])
+
+    class FakeLLM:
+        def __init__(self):
+            self.decisions = ["ACTION=RAG", "ACTION=ANSWER"]
+
+        def chat(self, query, temperature=0.7):
+            return self.decisions.pop(0)
+
+        def chat_stream(self, query, temperature=0.7):
+            yield {"thinking": "internal reasoning"}
+            yield {"token": "Hello"}
+            yield {"token": " world"}
+
+    monkeypatch.setattr("agents.react_agent.sanitize_input", lambda value: (value, True))
+    events = list(ReactAgent(FakeRAG(), FakeLLM()).run("question", stream=True))
+    tokens = [event["token"] for event in events if "token" in event]
+    finished = next(event for event in events if event.get("finished"))
+
+    assert tokens == ["Hello", " world"]
+    assert finished["answer"] == "Hello world"
+    assert all(isinstance(event, dict) for event in events)
+
+
+def test_llm_streaming_handles_think_tags_split_across_chunks(monkeypatch):
+    import ollama
+    from llm_client import OllamaClient
+
+    chunks = [
+        {"response": "a<th"},
+        {"response": "ink>sec"},
+        {"response": "ret</th"},
+        {"response": "ink>b"},
+    ]
+    monkeypatch.setattr(ollama, "generate", lambda **kwargs: iter(chunks))
+    events = list(OllamaClient().chat_stream("question"))
+    tokens = [event["token"] for event in events if "token" in event]
+    thinking = [event["thinking"] for event in events if "thinking" in event]
+
+    assert tokens == ["a", "b"]
+    assert thinking == ["secret"]
+
+
+def test_rag_streaming_handles_think_tags_split_across_chunks(monkeypatch):
+    import ollama
+    from llm_client import OllamaClient
+
+    chunks = [
+        {"response": "a<th"},
+        {"response": "ink>sec"},
+        {"response": "ret</th"},
+        {"response": "ink>b"},
+    ]
+    monkeypatch.setattr(ollama, "generate", lambda **kwargs: iter(chunks))
+    events = list(OllamaClient().generate_answer_stream("question", []))
+    tokens = [event["token"] for event in events if "token" in event]
+    thinking = [event["thinking"] for event in events if "thinking" in event]
+
+    assert tokens == ["a", "b"]
+    assert thinking == ["secret"]
