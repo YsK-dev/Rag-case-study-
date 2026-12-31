@@ -13,6 +13,7 @@ REQUEST_SECONDS = Histogram("rag_http_request_seconds", "Time until the response
 RETRIEVAL_SECONDS = Histogram("rag_retrieval_seconds", "Time to find the passages", buckets=SLOW_BUCKETS)
 GENERATION_SECONDS = Histogram("rag_generation_seconds", "Time to write the answer", ["model"],
                                buckets=SLOW_BUCKETS)
+LLM_ERRORS = Counter("rag_llm_errors_total", "Questions the language model failed to answer", ["model"])
 
 
 class MetricsMiddleware:

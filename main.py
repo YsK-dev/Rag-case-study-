@@ -13,22 +13,23 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, conint, confloat
 import logging
+import shutil
 import threading
 import time
 import json
 from typing import Optional, List, Dict
 
-from metrics import GENERATION_SECONDS, RETRIEVAL_SECONDS, MetricsMiddleware, metrics_response
+from metrics import GENERATION_SECONDS, LLM_ERRORS, RETRIEVAL_SECONDS, MetricsMiddleware, metrics_response
 
 # Detect test mode BEFORE heavy imports to avoid loading models
 TESTING = os.getenv("RAG_TESTING") == "1"
 
 if not TESTING:
     from rag_engine import RAGEngine
-    from llm_client import OllamaClient, sanitize_input
+    from llm_client import LLMError, OllamaClient, sanitize_input
 else:
-    # Import only sanitize_input for tests (lightweight)
-    from llm_client import sanitize_input
+    # The light parts only, for tests
+    from llm_client import LLMError, sanitize_input
 
 # Project paths
 BASE_DIR = Path(__file__).resolve().parent
@@ -63,7 +64,7 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="RAG Q&A API",
     description="Retrieval-Augmented Generation API for document-based question answering",
-    version="2.0.0"
+    version="2.1.0"
 )
 
 # Add CORS middleware
@@ -80,6 +81,13 @@ app.add_middleware(MetricsMiddleware)
 
 # Uploads and deletes run in worker threads; one at a time, so two never change the indexes together.
 _ingest_lock = threading.Lock()
+# Answers use worker threads too. A limit keeps some free for everything else (there are 40).
+MAX_ANSWERS = int(os.getenv("RAG_MAX_ANSWERS", "8"))
+_answer_slots = threading.BoundedSemaphore(MAX_ANSWERS)
+BUSY_MSG = "The server is busy with other questions. Please try again shortly."
+MAX_UPLOAD_MB = int(os.getenv("RAG_MAX_UPLOAD_MB", "100"))
+# Guards conversations, in memory and on disk.
+_history_lock = threading.RLock()
 
 # Model registry – each entry describes an Ollama model available to the frontend
 MODEL_REGISTRY = {
@@ -239,15 +247,17 @@ MAX_HISTORY_MESSAGES = 20  # max messages (not turns) kept per conversation
 def _get_history(conversation_id: Optional[str]) -> List[Dict[str, str]]:
     if not conversation_id:
         return []
-    return _conversations[conversation_id][-MAX_HISTORY_MESSAGES:]
+    with _history_lock:
+        return _conversations[conversation_id][-MAX_HISTORY_MESSAGES:]
 
 def _append_history(conversation_id: Optional[str], role: str, content: str):
     if not conversation_id:
         return
-    _conversations[conversation_id].append({"role": role, "content": content})
-    # Trim to avoid unbounded growth
-    if len(_conversations[conversation_id]) > MAX_HISTORY_MESSAGES * 2:
-        _conversations[conversation_id] = _conversations[conversation_id][-MAX_HISTORY_MESSAGES:]
+    with _history_lock:
+        _conversations[conversation_id].append({"role": role, "content": content})
+        # Trim to avoid unbounded growth
+        if len(_conversations[conversation_id]) > MAX_HISTORY_MESSAGES * 2:
+            _conversations[conversation_id] = _conversations[conversation_id][-MAX_HISTORY_MESSAGES:]
 
 # ── Chat history persistence (save messages per conversation to disk) ──
 CHAT_HISTORY_DIR = DATA_DIR / "chat_history"
@@ -282,16 +292,23 @@ def _save_chat_message(conversation_id: str, message: dict):
         return
     os.makedirs(CHAT_HISTORY_DIR, exist_ok=True)
     history_file = CHAT_HISTORY_DIR / f"{conversation_id}.json"
-    history: list = []
-    if history_file.exists():
-        try:
-            with open(history_file, "r") as f:
-                history = json.load(f)
-        except Exception:
-            history = []
-    history.append(message)
-    with open(history_file, "w") as f:
-        json.dump(history, f, indent=2)
+    with _history_lock:
+        history: list = []
+        if history_file.exists():
+            try:
+                with open(history_file, "r") as f:
+                    history = json.load(f)
+            except ValueError:
+                # Keep the damaged file instead of overwriting what may still be saved in it.
+                damaged = history_file.with_suffix(f".damaged-{int(time.time())}")
+                logger.error(f"Chat history {history_file} cannot be read; moved to {damaged}")
+                os.replace(history_file, damaged)
+        history.append(message)
+        # Write next to it, then swap, so nobody ever reads a half-written file.
+        new_file = history_file.with_suffix(".tmp")
+        with open(new_file, "w") as f:
+            json.dump(history, f, indent=2)
+        os.replace(new_file, history_file)
 
 def _load_chat_history(conversation_id: str) -> list:
     """Load persisted chat history for a conversation."""
@@ -338,12 +355,12 @@ def readiness_check():
     return {"status": "ready", "model": llm_client.model}
 
 @app.get("/metrics", include_in_schema=False)
-def metrics():
+async def metrics():
     """Request, search and answer timings in the Prometheus text format."""
     return metrics_response()
 
 @app.get("/api/vector-stores")
-async def vector_stores():
+def vector_stores():
     """Return available vector store backends and their stats."""
     return {
         "available": ["chroma", "faiss"],
@@ -355,8 +372,9 @@ async def vector_stores():
     }
 
 @app.get("/api/models")
-async def list_models():
+def list_models():
     """Return available LLM models with their metadata."""
+    installed = llm_client.installed_models()
     models = []
     for key, info in MODEL_REGISTRY.items():
         models.append({
@@ -365,6 +383,7 @@ async def list_models():
             "tier": info["tier"],
             "description": info["description"],
             "params": info["params"],
+            "installed": info["ollama_name"] in installed,
         })
     return {
         "models": models,
@@ -400,6 +419,11 @@ def generate_sse_stream(
     source_filter: Optional[str] = None,
 ):
     """Generator for Server-Sent Events streaming response"""
+    # Taken here, not in the endpoint: if the client leaves before the stream starts, nothing leaks.
+    if not _answer_slots.acquire(blocking=False):
+        yield f"data: {json.dumps({'error': BUSY_MSG})}\n\n"
+        yield "data: [DONE]\n\n"
+        return
     start_time = time.time()
     
     # Select vector store engine
@@ -515,9 +539,13 @@ def generate_sse_stream(
         yield "data: [DONE]\n\n"
         
     except Exception as e:
+        if isinstance(e, LLMError):
+            LLM_ERRORS.labels(model_name).inc()
         logger.error(f"Streaming error: {str(e)}", exc_info=True)
         yield f"data: {json.dumps({'error': str(e)})}\n\n"
         yield "data: [DONE]\n\n"
+    finally:
+        _answer_slots.release()
 
 # Plain "def": FastAPI runs it in a worker thread. As "async def" it blocked the whole server while
 # the model was writing, health checks included.
@@ -564,6 +592,8 @@ def chat(request: ChatRequest):
         )
     
     # Non-streaming response
+    if not _answer_slots.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail=BUSY_MSG, headers={"Retry-After": "10"})
     try:
         
         # Select vector store engine
@@ -672,9 +702,15 @@ def chat(request: ChatRequest):
             reasoning=ReasoningTrace(**reasoning, llm_thinking=_thinking)
         )
         
+    except LLMError as e:
+        LLM_ERRORS.labels(model_name).inc()
+        logger.error(f"Language model failed: {str(e)}")
+        raise HTTPException(status_code=503, detail=f"The language model did not answer: {str(e)}") from e
     except Exception as e:
         logger.error(f"Error processing question: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _answer_slots.release()
 
 @app.get("/api/pdf/{filename}")
 async def serve_pdf(filename: str):
@@ -685,7 +721,7 @@ async def serve_pdf(filename: str):
 # ── Document management endpoints ──
 
 @app.get("/api/documents")
-async def list_documents(vector_store: str = "chroma"):
+def list_documents(vector_store: str = "chroma"):
     """List all documents stored in the vector store."""
     if vector_store not in rag_engines:
         raise HTTPException(
@@ -720,25 +756,25 @@ def delete_document_endpoint(filename: str, vector_store: str = "chroma"):
 # ── Chat history persistence endpoints ──
 
 @app.get("/api/chat/history/{conversation_id}")
-async def get_chat_history(conversation_id: str):
+def get_chat_history(conversation_id: str):
     """Return persisted chat history for a conversation."""
     history = _load_chat_history(conversation_id)
     return {"conversation_id": conversation_id, "messages": history}
 
 @app.delete("/api/chat/history/{conversation_id}")
-async def clear_chat_history(conversation_id: str):
+def clear_chat_history(conversation_id: str):
     """Clear persisted chat history for a conversation."""
     if not _validate_conversation_id(conversation_id):
         raise HTTPException(status_code=400, detail="Invalid conversation_id")
     history_file = CHAT_HISTORY_DIR / f"{conversation_id}.json"
-    if history_file.exists():
-        os.remove(history_file)
-    if conversation_id in _conversations:
-        del _conversations[conversation_id]
+    with _history_lock:
+        if history_file.exists():
+            os.remove(history_file)
+        _conversations.pop(conversation_id, None)
     return {"status": "success", "message": f"History for {conversation_id} cleared"}
 
 @app.get("/api/chat/conversations")
-async def list_conversations():
+def list_conversations():
     """List all persisted conversation IDs."""
     os.makedirs(CHAT_HISTORY_DIR, exist_ok=True)
     files = sorted(CHAT_HISTORY_DIR.glob("*.json"), key=os.path.getmtime, reverse=True)
@@ -814,6 +850,9 @@ def upload_document(file: UploadFile = File(...)):
                 detail=f"Unsupported file type. Allowed: {allowed}"
             )
         
+        if file.size and file.size > MAX_UPLOAD_MB * 1024 * 1024:
+            raise HTTPException(status_code=413, detail=f"The file is larger than {MAX_UPLOAD_MB} MB")
+
         # Save uploaded file
         os.makedirs(UPLOAD_DIR, exist_ok=True)
         
@@ -825,12 +864,9 @@ def upload_document(file: UploadFile = File(...)):
             if rag_engine_faiss is not None:
                 rag_engine_faiss.delete_document(safe_name)
         
-            file_size = 0
-        
             with open(file_path, "wb") as buffer:
-                content = file.file.read()
-                file_size = len(content)
-                buffer.write(content)
+                shutil.copyfileobj(file.file, buffer)
+            file_size = file_path.stat().st_size
         
             logger.info(f"File saved to: {file_path}")
         
@@ -873,7 +909,7 @@ def upload_document(file: UploadFile = File(...)):
 
 
 @app.get("/api/documents/{filename}/preview")
-async def preview_document(filename: str):
+def preview_document(filename: str):
     """Extract text/table content from non-PDF documents for in-browser preview."""
     safe_name = Path(filename).name
     ext = Path(safe_name).suffix.lower()
