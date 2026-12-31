@@ -1,3 +1,4 @@
+import httpx
 import ollama
 import os
 import re
@@ -117,7 +118,12 @@ class OllamaClient:
         self.last_thinking = ""  # Store thinking from last generation
         # Without a limit, a server that accepts connections but never answers holds a worker thread
         # forever. It covers a whole answer, or the wait for the next word of a streamed one.
-        self._client = ollama.Client(timeout=float(os.getenv("RAG_LLM_TIMEOUT", "300")))
+        # Connecting has its own short limit: a server that is gone may not even refuse. Every question
+        # gets a new connection, because one kept from before can point to a server that is gone too.
+        self._client = ollama.Client(
+            timeout=httpx.Timeout(float(os.getenv("RAG_LLM_TIMEOUT", "300")), connect=5),
+            limits=httpx.Limits(max_keepalive_connections=0),
+        )
         self._status_client = ollama.Client(timeout=2)
 
     def installed_models(self) -> List[str]:

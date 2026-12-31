@@ -112,6 +112,12 @@ async def test_hanging_language_model_gives_an_error_not_an_answer(client, real_
     assert errors() == before + 2
 
 
+def test_a_missing_server_is_noticed_quickly_while_answers_may_be_slow(monkeypatch):
+    monkeypatch.setenv("RAG_LLM_TIMEOUT", "300")
+    timeout = llm_client.OllamaClient()._client._client.timeout
+    assert (timeout.connect, timeout.read) == (5, 300)
+
+
 @pytest.mark.asyncio
 async def test_too_many_questions_are_refused_and_slots_come_back(client, monkeypatch):
     monkeypatch.setattr(app_module, "_answer_slots", threading.BoundedSemaphore(1))

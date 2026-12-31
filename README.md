@@ -382,7 +382,7 @@ python tests/eval_judge.py --input my_questions.json --output judge_results.json
 | Data folder | `RAG_DATA_DIR` environment variable (uploads, history and indexes in one place) | the project folder |
 | Log file | `RAG_LOG_FILE` environment variable; empty means console only | `rag_system.log` |
 | Questions answered at the same time | `RAG_MAX_ANSWERS` environment variable | 8 |
-| Time limit for the language model | `RAG_LLM_TIMEOUT` environment variable, in seconds | 300 |
+| Time limit for the language model | `RAG_LLM_TIMEOUT` environment variable, in seconds (connecting: always 5) | 300 |
 | Largest upload | `RAG_MAX_UPLOAD_MB` environment variable | 100 |
 | Ollama address | `OLLAMA_HOST` environment variable | `http://127.0.0.1:11434` |
 | Reranker | `src/rag_engine.py` | `cross-encoder/ms-marco-MiniLM-L-6-v2` |
