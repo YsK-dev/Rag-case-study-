@@ -1,0 +1,59 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/ysk-dev/rag-case-study
+
+jobs:
+  kubernetes:
+    # Builds the image, installs the chart on a throw-away cluster and asks a real question.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: helm lint --strict deploy/helm/rag
+      - name: Free disk space for the model server image
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc && df -h /
+      - name: Build the image and start the cluster
+        run: |
+          kind create cluster --wait 120s & cluster=$!
+          docker build -t "$IMAGE:$GITHUB_SHA" .
+          wait "$cluster"
+          docker images "$IMAGE"
+      - run: kind load docker-image "$IMAGE:$GITHUB_SHA"
+      - name: Install the chart
+        run: |
+          helm install rag deploy/helm/rag --set image.tag="$GITHUB_SHA" \
+            --set app.storage=1Gi --set ollama.storage=5Gi --wait --timeout 15m
+      - run: deploy/kind/check.sh rag
+      - name: Show what happened
+        if: failure()
+        run: |
+          kubectl get pods,pvc -o wide
+          kubectl describe pods
+          kubectl logs deployment/rag --tail=100 || true
+          kubectl logs rag-ollama-0 --all-containers --tail=100 || true
+          df -h /
+      - name: Publish the tested image
+        if: github.event_name == 'push'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:main"
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:main"
