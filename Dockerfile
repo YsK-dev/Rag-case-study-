@@ -1,10 +1,9 @@
 FROM python:3.12-slim
 RUN useradd --create-home --uid 1000 app
 WORKDIR /app
-COPY requirements.txt .
+COPY requirements.lock .
 # CPU build of torch: the default one adds several GB of GPU libraries this app does not use.
-RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu \
- && pip install --no-cache-dir -r requirements.txt faiss-cpu
+RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.lock
 COPY src ./src
 # The search models go into the image, at the revisions pinned in the code, so a new container
 # starts without downloading anything and never writes to the model cache.
@@ -17,4 +16,5 @@ RUN mkdir /data && chown app:app /data
 USER 1000
 VOLUME /data
 EXPOSE 8000
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+# On a stop, answers that are being written get time to finish.
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "110"]

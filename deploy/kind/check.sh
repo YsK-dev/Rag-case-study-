@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Checks an installed release from the outside: a real question, a restart, metrics, and the network rule.
+# Checks an installed release from the outside: a real question, a restart, metrics,
+# the network rule, and what happens when the language model is down. For test clusters only: it
+# uploads a document, deletes the app's pod and stops the language model for a moment.
 # Usage: deploy/kind/check.sh [release name]
 set -euo pipefail
 release="${1:-rag}"
@@ -8,12 +10,13 @@ work=$(mktemp -d)
 forward_pid=
 
 forward() {
-  [ -z "$forward_pid" ] || kill "$forward_pid" 2>/dev/null || true
+  [ -z "$forward_pid" ] || { kill "$forward_pid" 2>/dev/null || true; wait "$forward_pid" 2>/dev/null || true; }
+  if curl -s "$url" >/dev/null; then echo "Port 8080 is already in use" >&2; exit 1; fi
   kubectl port-forward "service/$release" 8080:80 >"$work/forward.log" 2>&1 &
   forward_pid=$!
   curl -fsS --retry 30 --retry-delay 1 --retry-all-errors "$url/api/ready" >/dev/null
 }
-trap '[ -z "$forward_pid" ] || kill "$forward_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
+trap '[ -z "$forward_pid" ] || kill "$forward_pid" 2>/dev/null || true; rm -rf "$work"; kubectl delete pod stranger --ignore-not-found --now >/dev/null' EXIT
 
 ask() {
   curl -fsS --max-time 600 "$url/api/chat" -H 'Content-Type: application/json' \
@@ -39,7 +42,7 @@ ask | check_answer
 
 echo "== 2. Delete the pod; the document must still be there"
 kubectl delete pod -l "app.kubernetes.io/name=rag,app.kubernetes.io/instance=$release"
-kubectl rollout status "deployment/$release" --timeout=300s
+kubectl rollout status "statefulset/$release" --timeout=300s
 forward
 ask | check_answer
 
@@ -56,5 +59,20 @@ if kubectl exec stranger -- wget -qO- -T 5 "http://$release-ollama:11434/api/ver
   echo "FAILED: the network rule does not block other pods" >&2
   exit 1
 fi
-kubectl delete pod stranger --now >/dev/null
+# The model server itself must be fine, or "blocked" would prove nothing.
+kubectl wait --for=condition=Ready "pod/$release-ollama-0" --timeout=10s
+curl -fsS "$url/api/ready"; echo
+
+echo "== 5. Without the language model: a clear error, counted, and documents still available"
+kubectl scale "statefulset/$release-ollama" --replicas=0
+kubectl wait --for=delete "pod/$release-ollama-0" --timeout=120s
+status=$(curl -s -o "$work/reply" -w '%{http_code}' --max-time 60 "$url/api/chat" \
+  -H 'Content-Type: application/json' -d '{"question": "What is the wifi password of the Bluebird office?"}')
+echo "chat: $status $(cat "$work/reply")"
+[ "$status" = 503 ]
+curl -fsS "$url/api/documents" | grep office.txt
+curl -fsS "$url/metrics" | grep 'rag_llm_errors_total{model="qwen3:1.7b"} 1.0'
+kubectl scale "statefulset/$release-ollama" --replicas=1
+kubectl rollout status "statefulset/$release-ollama" --timeout=300s
+curl -fsS --retry 30 --retry-delay 1 --retry-all-errors "$url/api/ready"; echo
 echo "All checks passed."

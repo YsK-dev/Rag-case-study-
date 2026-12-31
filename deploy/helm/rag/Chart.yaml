@@ -3,4 +3,4 @@ name: rag
 description: Document Q&A (FastAPI + ChromaDB) with its own Ollama language model server
 type: application
 version: 0.1.0
-appVersion: "2.0.0"
+appVersion: "2.1.0"

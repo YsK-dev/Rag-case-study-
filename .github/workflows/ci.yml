@@ -5,6 +5,16 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/ysk-dev/rag-case-study
+
 jobs:
   unit-tests:
     runs-on: ubuntu-24.04
@@ -33,4 +43,74 @@ jobs:
           cache-dependency-path: requirements.txt
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -r requirements.txt faiss-cpu
-      - run: python -m pytest -v tests/test_embedders.py tests/test_bm25_tokens.py tests/test_chroma_paging.py
+      - run: python -m pytest -v tests/test_embedders.py tests/test_bm25_tokens.py tests/test_chroma_paging.py tests/test_concurrency.py
+
+  kubernetes:
+    # Builds the image, installs the chart on a throw-away cluster and asks a real question.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: helm lint --strict deploy/helm/rag
+      - name: Free disk space for the model server image
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc && df -h /
+      - name: Build the image and start the cluster
+        run: |
+          kind create cluster --wait 120s & cluster=$!
+          docker build -t "$IMAGE:$GITHUB_SHA" .
+          wait "$cluster"
+          docker images "$IMAGE"
+      - run: kind load docker-image "$IMAGE:$GITHUB_SHA"
+      - name: Install the chart
+        run: |
+          helm install rag deploy/helm/rag --set image.tag="$GITHUB_SHA" \
+            --set app.storage=1Gi --set ollama.storage=5Gi --wait --timeout 15m
+      - run: deploy/kind/check.sh rag
+      - name: Show what happened
+        if: failure()
+        run: |
+          kubectl get pods,pvc -o wide
+          kubectl describe pods
+          kubectl logs rag-0 --tail=100 || true
+          kubectl logs rag-ollama-0 --all-containers --tail=100 || true
+          df -h /
+      - name: Keep the tested image for publishing
+        if: github.event_name == 'push'
+        run: docker save "$IMAGE:$GITHUB_SHA" | zstd -T0 -o image.tar.zst
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push'
+        with:
+          name: image
+          path: image.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    # Only from main, only after every test, and exactly the image that was tested.
+    if: github.event_name == 'push'
+    needs: [unit-tests, engine-tests, kubernetes]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: image
+      - name: Push the image
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          zstd -dc image.tar.zst | docker load
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_SHA"
+          # A version is published once and never overwritten; raise appVersion for a new one.
+          version=$(helm show chart deploy/helm/rag | sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p')
+          test -n "$version"
+          if docker manifest inspect "$IMAGE:$version" >/dev/null 2>&1; then
+            echo "$version is already published"
+          else
+            docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:$version"
+            docker push "$IMAGE:$version"
+          fi

@@ -49,7 +49,14 @@ spec:
           args:
             - |
               ollama serve &
-              until ollama list >/dev/null 2>&1; do sleep 1; done
+              server=$!
+              tries=0
+              until ollama list >/dev/null 2>&1; do
+                kill -0 "$server" || { echo "ollama serve stopped"; exit 1; }
+                tries=$((tries + 1))
+                [ "$tries" -lt 60 ] || { echo "ollama serve did not start"; exit 1; }
+                sleep 1
+              done
               {{- range .Values.ollama.models }}
               ollama show {{ . | quote }} >/dev/null 2>&1 || ollama pull {{ . | quote }}
               {{- end }}
@@ -60,6 +67,7 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
+          resources: {{- toYaml .Values.ollama.resources | nindent 12 }}
           volumeMounts: &mounts
             - {name: models, mountPath: /models}
             - {name: tmp, mountPath: /tmp}
@@ -73,6 +81,7 @@ spec:
           readinessProbe:
             httpGet: {path: /api/version, port: http}
             periodSeconds: 5
+            timeoutSeconds: 5
           livenessProbe:
             httpGet: {path: /api/version, port: http}
             periodSeconds: 10
@@ -92,7 +101,8 @@ spec:
           requests:
             storage: {{ .Values.ollama.storage }}
 ---
-# Ollama has no login of its own, so only the app may talk to it.
+# Ollama has no login of its own, so only the app may talk to it. This works only on clusters whose
+# network plugin enforces network policies.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
