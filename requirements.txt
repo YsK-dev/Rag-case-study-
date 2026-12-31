@@ -5,6 +5,7 @@ chromadb
 sentence-transformers>=4.0
 pypdf
 python-multipart
+prometheus-client
 ollama
 pymupdf
 python-docx

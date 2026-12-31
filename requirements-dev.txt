@@ -2,6 +2,7 @@
 # load any model, so the heavy packages in requirements.txt are not needed here.
 fastapi>=0.110
 python-multipart
+prometheus-client
 ollama
 requests
 httpx>=0.27

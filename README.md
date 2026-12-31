@@ -290,6 +290,42 @@ curl -X POST http://localhost:8000/api/chat \
   -d '{"question": "What does the report say about costs?", "model": "qwen3-1.7b", "top_k": 3}'
 ```
 
+## Run it on Kubernetes
+
+The Helm chart in [`deploy/helm/rag`](deploy/helm/rag) installs the app and its own Ollama server.
+You need a cluster with a default storage class and about 25 GB of disk for the default settings.
+
+```bash
+docker build -t rag:local .
+kind create cluster && kind load docker-image rag:local
+helm install rag deploy/helm/rag --set image.repository=rag --set image.tag=local --wait --timeout 15m
+deploy/kind/check.sh rag                          # asks a real question and runs the checks below
+```
+
+For every pull request, CI does the same on a throw-away cluster and checks from the outside that:
+
+1. the app answers a question from an uploaded document, with the real models;
+2. the document is still there after the app's pod is deleted;
+3. the question shows up in the metrics;
+4. another pod can reach the app but not the language model, which has no login of its own;
+5. with the language model stopped, a question gets a 503 error, the error is counted in the
+   metrics, and the documents are still available.
+
+How it is set up:
+
+- **One copy of the app.** The index is a ChromaDB folder on one disk, so a second copy would need a
+  shared vector database first. An update stops the old copy before it starts the new one, so there
+  is a short break.
+- **It answers at most 8 questions at a time** (`RAG_MAX_ANSWERS`). More get a 503 "busy" reply instead of
+  slowing everything down.
+- **Limited rights.** Both containers run without root, with a read-only file system.
+- **The search models are inside the image,** and all Python packages are pinned
+  (`requirements.lock`), so a restart downloads nothing.
+- **Uninstalling keeps the disks** with the documents and the models; delete them yourself if you
+  no longer need them.
+
+The app itself has no login. Do not open it to the internet without putting one in front of it.
+
 ## API
 
 | Endpoint | Method | What it does |
@@ -304,7 +340,9 @@ curl -X POST http://localhost:8000/api/chat \
 | `/api/feedback` | POST | Thumbs up or down for an answer |
 | `/api/models` | GET | Available models |
 | `/api/vector-stores` | GET | Available search back ends (ChromaDB, FAISS) |
-| `/api/health` | GET | Health check |
+| `/api/health` | GET | Is the server alive? |
+| `/api/ready` | GET | Can it answer now? 503 until the language model is available |
+| `/metrics` | GET | Request, search and answer timings for Prometheus |
 
 ## Tests
 
@@ -314,15 +352,15 @@ second. The tests of the search metrics run there too.
 
 The engine tests need the full requirements. They use the real ChromaDB and FAISS with a small
 fake embedding model, so no model is downloaded. They check the question prefix, unit-length
-vectors, one index per embedding model, the refusal of an index built with another model, and
-the BM25 word splitting. CI runs both sets.
+vectors, one index per embedding model, the refusal of an index built with another model, the BM25
+word splitting, and searching while documents are added and deleted. CI runs both sets.
 
 ```bash
 pip install -r requirements-dev.txt
 RAG_TESTING=1 python -m pytest                        # light tests
 
 pip install -r requirements.txt faiss-cpu
-python -m pytest tests/test_embedders.py tests/test_bm25_tokens.py   # engine tests
+python -m pytest tests/test_embedders.py tests/test_bm25_tokens.py tests/test_concurrency.py   # engine tests
 ```
 
 ## Scoring answers with judge models
@@ -341,6 +379,12 @@ python tests/eval_judge.py --input my_questions.json --output judge_results.json
 |---|---|---|
 | Models | `MODEL_REGISTRY` in `main.py` | `qwen3-1.7b`, `qwen3-4b-thinking` |
 | Embedding model | `RAG_EMBEDDER` environment variable (`EMBEDDERS` in `src/rag_engine.py`) | `bge-small-en-v1.5` |
+| Data folder | `RAG_DATA_DIR` environment variable (uploads, history and indexes in one place) | the project folder |
+| Log file | `RAG_LOG_FILE` environment variable; empty means console only | `rag_system.log` |
+| Questions answered at the same time | `RAG_MAX_ANSWERS` environment variable | 8 |
+| Time limit for the language model | `RAG_LLM_TIMEOUT` environment variable, in seconds (connecting: always 5) | 300 |
+| Largest upload | `RAG_MAX_UPLOAD_MB` environment variable | 100 |
+| Ollama address | `OLLAMA_HOST` environment variable | `http://127.0.0.1:11434` |
 | Reranker | `src/rag_engine.py` | `cross-encoder/ms-marco-MiniLM-L-6-v2` |
 | Passage size | `src/rag_engine.py` | about 500 characters, 100 overlap, joined up to 1,000 |
 | Confidence cut-off | `retrieve()` in `src/rag_engine.py` | 0.3 |

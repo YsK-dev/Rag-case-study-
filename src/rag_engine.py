@@ -6,6 +6,7 @@ import json as json_mod
 import math
 import os
 import re
+import threading
 import uuid
 from collections import Counter
 from typing import Dict, List, Optional, Tuple
@@ -133,6 +134,11 @@ class RAGEngine:
                 checked when the index is opened.
         """
         self.backend = backend
+        # Searches run while documents are added or deleted (one writer at a time). The FAISS index
+        # and its lists change together under this lock, and the lists are replaced, never edited,
+        # so a search that already took them keeps a consistent set.
+        self._faiss_lock = threading.Lock()
+        self._corpus_version = 0  # goes up after every change; see _corpus_changed()
         embedder = resolve_embedder(embedder if embedder is not None else os.getenv("RAG_EMBEDDER"))
         self.embedder = embedder
         spec = EMBEDDERS[embedder]
@@ -252,6 +258,11 @@ class RAGEngine:
             self.faiss_ids = []
             print("Created new FAISS index (IndexFlatL2)")
 
+    def _corpus_changed(self) -> None:
+        """Make every BM25 index built from the documents before this change invalid."""
+        self._corpus_version += 1
+        self._bm25_cache = None
+
     def _save_faiss(self) -> None:
         """Persist the FAISS index and sidecar metadata to disk."""
         index_path = os.path.join(self.faiss_db_path, "faiss.index")
@@ -278,31 +289,32 @@ class RAGEngine:
     ) -> None:
         """Add vectors + metadata to the FAISS store."""
         vectors = np.array(embeddings, dtype=np.float32)
-        self.faiss_index.add(vectors)
-        self.faiss_documents.extend(texts)
-        self.faiss_metadatas.extend(metadatas)
-        self.faiss_ids.extend(ids)
+        with self._faiss_lock:
+            self.faiss_index.add(vectors)
+            self.faiss_documents = self.faiss_documents + texts
+            self.faiss_metadatas = self.faiss_metadatas + metadatas
+            self.faiss_ids = self.faiss_ids + ids
         self._save_faiss()
 
     def _faiss_query(
         self, query_embedding: List[float], n_results: int
     ) -> Dict:
         """Query the FAISS index and return chroma-compatible dict."""
-        if self.faiss_index.ntotal == 0:
-            return {
-                "documents": [[]],
-                "metadatas": [[]],
-                "distances": [[]],
-            }
-
         query_vec = np.array(
             [query_embedding], dtype=np.float32
         )
-        n_results = min(n_results, self.faiss_index.ntotal)
-
-        distances, indices = self.faiss_index.search(
-            query_vec, n_results
-        )
+        with self._faiss_lock:
+            documents, metadatas = self.faiss_documents, self.faiss_metadatas
+            if self.faiss_index.ntotal == 0:
+                return {
+                    "documents": [[]],
+                    "metadatas": [[]],
+                    "distances": [[]],
+                }
+            n_results = min(n_results, self.faiss_index.ntotal)
+            distances, indices = self.faiss_index.search(
+                query_vec, n_results
+            )
 
         docs: List[str] = []
         metas: List[Dict] = []
@@ -311,8 +323,8 @@ class RAGEngine:
         for i, idx in enumerate(indices[0]):
             if idx < 0:  # FAISS returns -1 for unfilled slots
                 continue
-            docs.append(self.faiss_documents[idx])
-            metas.append(self.faiss_metadatas[idx])
+            docs.append(documents[idx])
+            metas.append(metadatas[idx])
             dists.append(float(distances[0][i]))
 
         return {
@@ -1123,8 +1135,7 @@ class RAGEngine:
                 ids=ids,
             )
 
-        # Invalidate BM25 cache (corpus changed)
-        self._bm25_cache = None
+        self._corpus_changed()
 
         basename = os.path.basename(file_path)
         dedup_msg = (
@@ -1299,7 +1310,7 @@ class RAGEngine:
         """Run BM25 keyword search over all stored documents.
 
         Uses a cache to avoid rebuilding the BM25 index on every query.
-        Cache is invalidated when corpus size changes.
+        The cache is dropped when documents are added or deleted.
 
         Args:
             query: Raw query string.
@@ -1311,61 +1322,34 @@ class RAGEngine:
         if not BM25_AVAILABLE:
             return [], []
 
-        # Gather corpus from the active backend
+        # Read the version before the documents: if they change while the index is being built, the
+        # version has moved on and nobody uses this index again.
+        version = self._corpus_version
         if self.backend == "faiss":
-            corpus = self.faiss_documents
-            metas = self.faiss_metadatas
+            with self._faiss_lock:
+                corpus, metas = self.faiss_documents, self.faiss_metadatas
             corpus_size = len(corpus)
         else:
-            # Pull all documents from ChromaDB
-            total = self.collection.count()
-            if total == 0:
-                return [], []
-            corpus_size = total
-            # Check if cache is valid (same corpus size)
-            if (
-                self._bm25_cache is not None
-                and self._bm25_cache.get("corpus_size") == corpus_size
-            ):
-                corpus = self._bm25_cache["corpus"]
-                metas = self._bm25_cache["metas"]
-                bm25 = self._bm25_cache["bm25"]
-            else:
-                # Cache miss - rebuild BM25 index
-                all_data = self._chroma_all(["documents", "metadatas"])
-                corpus = all_data["documents"]
-                metas = all_data["metadatas"]
-                if not corpus:
-                    return [], []
-                tokenized_corpus = [bm25_tokens(doc) for doc in corpus]
-                bm25 = BM25Okapi(tokenized_corpus)
-                # Store in cache
-                self._bm25_cache = {
-                    "corpus_size": corpus_size,
-                    "corpus": corpus,
-                    "metas": metas,
-                    "bm25": bm25,
-                }
-
-        if not corpus:
+            corpus_size = self.collection.count()
+        if corpus_size == 0:
             return [], []
 
-        # For FAISS backend, also use cache logic
-        if self.backend == "faiss":
-            if (
-                self._bm25_cache is not None
-                and self._bm25_cache.get("corpus_size") == corpus_size
-            ):
-                bm25 = self._bm25_cache["bm25"]
-            else:
-                tokenized_corpus = [bm25_tokens(doc) for doc in corpus]
-                bm25 = BM25Okapi(tokenized_corpus)
-                self._bm25_cache = {
-                    "corpus_size": corpus_size,
-                    "corpus": corpus,
-                    "metas": metas,
-                    "bm25": bm25,
-                }
+        cache = self._bm25_cache
+        if cache is None or (cache["version"], cache["corpus_size"]) != (version, corpus_size):
+            if self.backend != "faiss":
+                all_data = self._chroma_all(["documents", "metadatas"])
+                corpus, metas = all_data["documents"], all_data["metadatas"]
+                if not corpus:
+                    return [], []
+            cache = {
+                "version": version,
+                "corpus_size": corpus_size,
+                "corpus": corpus,
+                "metas": metas,
+                "bm25": BM25Okapi([bm25_tokens(doc) for doc in corpus]),
+            }
+            self._bm25_cache = cache
+        corpus, metas, bm25 = cache["corpus"], cache["metas"], cache["bm25"]
 
         query_tokens = bm25_tokens(query)
         scores = bm25.get_scores(query_tokens)
@@ -1446,19 +1430,19 @@ class RAGEngine:
             new_metas = [self.faiss_metadatas[i] for i in indices_to_keep]
             new_ids = [self.faiss_ids[i] for i in indices_to_keep]
 
-            # Rebuild FAISS index
-            self.faiss_index = faiss.IndexFlatL2(self.embedding_dim)
+            # Build the smaller index from the stored vectors, then swap it in with its lists
+            new_index = faiss.IndexFlatL2(self.embedding_dim)
             if new_docs:
-                embeddings = self.embed_passages(new_docs).tolist()
-                vectors = np.array(embeddings, dtype=np.float32)
-                self.faiss_index.add(vectors)
+                vectors = self.faiss_index.reconstruct_n(0, self.faiss_index.ntotal)
+                new_index.add(vectors[indices_to_keep])
 
-            self.faiss_documents = new_docs
-            self.faiss_metadatas = new_metas
-            self.faiss_ids = new_ids
+            with self._faiss_lock:
+                self.faiss_index = new_index
+                self.faiss_documents = new_docs
+                self.faiss_metadatas = new_metas
+                self.faiss_ids = new_ids
             self._save_faiss()
-            # Invalidate BM25 cache (corpus changed)
-            self._bm25_cache = None
+            self._corpus_changed()
             return f"Deleted {removed} chunks for '{source_name}'"
 
         # ChromaDB
@@ -1483,8 +1467,7 @@ class RAGEngine:
             batch = ids_to_delete[i : i + 5000]
             self.collection.delete(ids=batch)
 
-        # Invalidate BM25 cache (corpus changed)
-        self._bm25_cache = None
+        self._corpus_changed()
 
         return f"Deleted {len(ids_to_delete)} chunks for '{source_name}'"
 

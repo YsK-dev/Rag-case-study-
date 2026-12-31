@@ -1,0 +1,123 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-ollama
+spec:
+  selector:
+    app.kubernetes.io/name: ollama
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: 11434
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}-ollama
+spec:
+  serviceName: {{ .Release.Name }}-ollama
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ollama
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ollama
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      {{- with .Values.ollama.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.ollama.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        # Models stay on the disk, so only the first start downloads them.
+        - name: pull-models
+          image: {{ .Values.ollama.image }}
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              ollama serve &
+              server=$!
+              tries=0
+              until ollama list >/dev/null 2>&1; do
+                kill -0 "$server" || { echo "ollama serve stopped"; exit 1; }
+                tries=$((tries + 1))
+                [ "$tries" -lt 60 ] || { echo "ollama serve did not start"; exit 1; }
+                sleep 1
+              done
+              {{- range .Values.ollama.models }}
+              ollama show {{ . | quote }} >/dev/null 2>&1 || ollama pull {{ . | quote }}
+              {{- end }}
+          env: &env
+            - {name: HOME, value: /models}
+            - {name: OLLAMA_MODELS, value: /models}
+          securityContext: &locked
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources: {{- toYaml .Values.ollama.resources | nindent 12 }}
+          volumeMounts: &mounts
+            - {name: models, mountPath: /models}
+            - {name: tmp, mountPath: /tmp}
+      containers:
+        - name: ollama
+          image: {{ .Values.ollama.image }}
+          env: *env
+          ports:
+            - name: http
+              containerPort: 11434
+          readinessProbe:
+            httpGet: {path: /api/version, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: {path: /api/version, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          securityContext: *locked
+          resources: {{- toYaml .Values.ollama.resources | nindent 12 }}
+          volumeMounts: *mounts
+      volumes:
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: models
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: {{ .Values.ollama.storage }}
+---
+# Ollama has no login of its own, so only the app may talk to it. This works only on clusters whose
+# network plugin enforces network policies.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-ollama
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ollama
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rag
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - port: http

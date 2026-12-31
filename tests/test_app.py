@@ -473,7 +473,7 @@ def test_llm_streaming_handles_think_tags_split_across_chunks(monkeypatch):
         {"response": "ret</th"},
         {"response": "ink>b"},
     ]
-    monkeypatch.setattr(ollama, "generate", lambda **kwargs: iter(chunks))
+    monkeypatch.setattr(ollama.Client, "generate", lambda self, **kwargs: iter(chunks))
     events = list(OllamaClient().chat_stream("question"))
     tokens = [event["token"] for event in events if "token" in event]
     thinking = [event["thinking"] for event in events if "thinking" in event]
@@ -492,7 +492,7 @@ def test_rag_streaming_handles_think_tags_split_across_chunks(monkeypatch):
         {"response": "ret</th"},
         {"response": "ink>b"},
     ]
-    monkeypatch.setattr(ollama, "generate", lambda **kwargs: iter(chunks))
+    monkeypatch.setattr(ollama.Client, "generate", lambda self, **kwargs: iter(chunks))
     events = list(OllamaClient().generate_answer_stream("question", []))
     tokens = [event["token"] for event in events if "token" in event]
     thinking = [event["thinking"] for event in events if "thinking" in event]

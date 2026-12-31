@@ -1,4 +1,6 @@
+import httpx
 import ollama
+import os
 import re
 from typing import List, Optional, Generator, Tuple, Dict
 
@@ -100,6 +102,10 @@ def sanitize_input(text: str) -> Tuple[str, bool]:
     return cleaned, True
 
 
+class LLMError(Exception):
+    """The language model did not answer (server down, model missing, or time limit reached)."""
+
+
 class OllamaClient:
     def __init__(self, model: str = "qwen3:1.7b"):
         """
@@ -110,6 +116,26 @@ class OllamaClient:
         """
         self.model = model
         self.last_thinking = ""  # Store thinking from last generation
+        # Without a limit, a server that accepts connections but never answers holds a worker thread
+        # forever. It covers a whole answer, or the wait for the next word of a streamed one.
+        # Connecting has its own short limit: a server that is gone may not even refuse. Every question
+        # gets a new connection, because one kept from before can point to a server that is gone too.
+        self._client = ollama.Client(
+            timeout=httpx.Timeout(float(os.getenv("RAG_LLM_TIMEOUT", "300")), connect=5),
+            limits=httpx.Limits(max_keepalive_connections=0),
+        )
+        self._status_client = ollama.Client(timeout=2)
+
+    def installed_models(self) -> List[str]:
+        """Names of the models on the Ollama server; empty when it does not answer."""
+        try:
+            return [m.model for m in self._status_client.list().models]
+        except Exception:
+            return []
+
+    def is_ready(self) -> bool:
+        """True when the Ollama server answers and has the default model."""
+        return self.model in self.installed_models()
 
     # ----------------------------------------------------------------
     #  Prompt builders
@@ -204,7 +230,7 @@ Answer:"""
         
         try:
             # Call Ollama API
-            response = ollama.generate(
+            response = self._client.generate(
                 model=use_model,
                 prompt=prompt,
                 options={
@@ -227,7 +253,7 @@ Answer:"""
             return answer, thinking
             
         except Exception as e:
-            return f"Error generating response: {str(e)}", ""
+            raise LLMError(str(e)) from e
     
     def generate_answer_stream(
         self, 
@@ -255,7 +281,7 @@ Answer:"""
         
         try:
             # Call Ollama API with streaming
-            stream = ollama.generate(
+            stream = self._client.generate(
                 model=use_model,
                 prompt=prompt,
                 stream=True,
@@ -267,7 +293,7 @@ Answer:"""
             yield from _thinking_events(stream)
                     
         except Exception as e:
-            yield {'token': f"Error: {str(e)}"}
+            raise LLMError(str(e)) from e
     
     def chat(
         self,
@@ -288,7 +314,7 @@ Answer:"""
         """
         try:
             prompt = self._build_chat_prompt(query, chat_history)
-            response = ollama.generate(
+            response = self._client.generate(
                 model=self.model,
                 prompt=prompt,
                 options={
@@ -325,7 +351,7 @@ Answer:"""
         """
         try:
             prompt = self._build_chat_prompt(query, chat_history)
-            stream = ollama.generate(
+            stream = self._client.generate(
                 model=self.model,
                 prompt=prompt,
                 stream=True,

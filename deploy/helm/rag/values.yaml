@@ -1,0 +1,28 @@
+image:
+  repository: ghcr.io/ysk-dev/rag-case-study
+  tag: ""  # empty means the chart's appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# The index (ChromaDB on SQLite) and conversations live on one disk, so the app runs as one copy.
+# Running more copies needs a shared vector database first.
+app:
+  storage: 5Gi  # cannot be changed by "helm upgrade" later
+  resources:
+    requests: {cpu: 500m, memory: 2Gi}
+    limits: {memory: 4Gi}
+
+ollama:
+  image: ollama/ollama:0.40.26
+  # Downloaded before the server starts. qwen3:1.7b must stay in the list: it is the app's default.
+  # For the larger model, add pielee/qwen3-4b-thinking-2507_q8:latest and more memory.
+  models:
+    - qwen3:1.7b
+  storage: 20Gi  # cannot be changed by "helm upgrade" later
+  resources:
+    requests: {cpu: "1", memory: 3Gi}
+    limits: {memory: 6Gi}
+  # On a GPU cluster: resources.limits."nvidia.com/gpu": 1, plus the node selector and
+  # tolerations of the GPU nodes. Not tested here.
+  nodeSelector: {}
+  tolerations: []
