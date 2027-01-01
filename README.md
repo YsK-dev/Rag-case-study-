@@ -396,3 +396,7 @@ To add an Ollama model, pull it and add an entry to `MODEL_REGISTRY` in `main.py
 
 The [`docs/`](docs/) folder has the design notes written during the project: the problem, the
 model layer, the search layer, the API, the architecture and a comparison of the tools considered.
+
+## License
+
+[MIT](LICENSE)
