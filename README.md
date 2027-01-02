@@ -7,6 +7,49 @@ This repository holds the back end, a FastAPI service. You can use it from the b
 (`/docs`) or from any front end. The web front end shown in the design notes is not part of this
 repository.
 
+```mermaid
+flowchart LR
+    subgraph Upload
+        F[PDF, Word, Excel,<br/>CSV, slides, HTML, text] --> P[Split into passages<br/>about 500 characters]
+        P --> V[(ChromaDB<br/>vectors, bge-small-en-v1.5)]
+        V -.-> K[BM25 keyword index,<br/>built from the same passages]
+    end
+    subgraph Question
+        Q[Question] --> S[Safety check]
+        S -->|injection phrase| X[Rejected, error 400]
+        S --> V
+        S --> K
+        V --> R[Cross-encoder reranker]
+        K --> R
+        R -->|no passage with<br/>confidence 0.3 or more| N[Says it cannot answer]
+        R -->|best 3 passages| L[Qwen3 through Ollama]
+        L --> A[Answer with its sources,<br/>streamed on request]
+    end
+```
+
+## At a glance
+
+- **Measured search.** On the SciFact benchmark (300 test claims), the app's default call puts
+  a correct passage in the top 3 for 67.0% of claims. Vector search alone reaches nDCG@10 0.713
+  (the benchmark's usual score; 1.0 is perfect). Differences come with 95% intervals. The
+  embedding model, the keyword-search fix and the reranker were also checked on a second
+  dataset, FiQA.
+- **Measuring changed the code.** It led to a better embedding model for search by meaning
+  (+0.068 nDCG@10 on SciFact, +0.035 on FiQA). The app's own top-3 result stayed at 67.0%,
+  because the reranker picks the final passages. Measuring also found two bugs: keyword search
+  split text on spaces only, and keyword search, the document list and deleting failed on
+  indexes of more than about 32,000 passages.
+- **Deployment tested on every pull request.** CI installs the Helm chart on a throw-away
+  Kubernetes cluster, asks a real question with the real models, restarts the app and checks
+  the documents are still there.
+- **Where it falls short.** With the new embedding model the reranker does not clearly pay for
+  itself. Its confidence tells answerable from unanswerable questions apart only weakly (AUROC
+  0.70, where 0.5 is chance). The tables below show both.
+
+Sections: [What it does](#what-it-does) · [How well the search works](#how-well-the-search-works) ·
+[Run it](#run-it) · [Run it on Kubernetes](#run-it-on-kubernetes) · [API](#api) ·
+[Tests](#tests) · [Settings](#settings)
+
 ## What it does
 
 - **Reads many file types:** PDF (with tables), Word, Excel, CSV, PowerPoint, HTML, Markdown and
@@ -213,10 +256,10 @@ favours vector search there. With the app's cut-off, the SciFact test claims wen
   vector search gets 53.7% here against 54.3% for the exact search in the embedding model check
   (the two disagree on 6 questions).
 
-**A bug found by this check.** Above about 32,000 chunks, ChromaDB refuses to return the whole
+**A bug found by this check.** Above about 32,000 passages, ChromaDB refuses to return the whole
 index in one request. Keyword search, the document list and deleting a document all asked for
 that, so they failed on large indexes. They now read in pages of 5,000, and a test covers the real
-limit with 33,000 chunks. The first run of this check stopped on that bug before any question was
+limit with 33,000 passages. The first run of this check stopped on that bug before any question was
 scored; it was then fixed and the check run again.
 
 **A larger reranker did not help either.** Two candidates went into the app's call without the
